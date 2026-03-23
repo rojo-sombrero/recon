@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Quick memory save & sync to GitHub
+set -euo pipefail
+
+MEMDIR="/mnt/usb/memory"
+cd "$MEMDIR"
+
+case "${1:-sync}" in
+  sync)
+    git add -A
+    git diff --cached --quiet && echo "Nothing new to remember." && exit 0
+    git commit -m "memory update $(date '+%Y-%m-%d %H:%M')"
+    git push -u origin main 2>/dev/null || git push --set-upstream origin main
+    echo "Memory synced."
+    ;;
+  log)
+    git log --oneline -20
+    ;;
+  diff)
+    git diff
+    ;;
+  *)
+    echo "Usage: memory [sync|log|diff]"
+    ;;
+esac

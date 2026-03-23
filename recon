@@ -13,7 +13,7 @@
 #   -q            Quiet mode (less output)
 #   -h            Show this help
 
-set -euo pipefail
+set -uo pipefail
 
 # Colors
 RED='\033[0;31m'
@@ -197,6 +197,7 @@ phase_http() {
   sort -u -o "$targets" "$targets"
 
   if command -v httpx &>/dev/null; then
+    touch "$httpfile"
     httpx -l "$targets" -silent -status-code -title -tech-detect \
       -follow-redirects -o "$httpfile" 2>/dev/null || true
 
