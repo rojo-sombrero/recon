@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  watchdog - continuous scope monitor                         ║
+# ║  rojo-sombrero edition                                       ║
+# ╚══════════════════════════════════════════════════════════════╝
+#
+# Usage: watchdog <scope-file> [options]
+#   scope-file    File with one domain per line
+#   -i <mins>     Interval between scans (default: 60)
+#   -o <dir>      Output directory (default: /mnt/usb/loot/watchdog)
+#   -w <url>      Webhook URL for alerts (Discord/Slack)
+#   -h            Show this help
+#
+# The scope file is just a list of root domains:
+#   example.com
+#   target.org
+
+set -uo pipefail
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+BLUE='\033[0;34m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+BOLD='\033[1m'
+
+SCOPE_FILE=""
+INTERVAL=60
+OUTDIR="/mnt/usb/loot/watchdog"
+WEBHOOK=""
+export PATH="$HOME/go/bin:$PATH"
+
+banner() {
+  echo -e "${YELLOW}"
+  echo '  ┬ ┬┌─┐┌┬┐┌─┐┬ ┬┌┬┐┌─┐┌─┐'
+  echo '  │││├─┤ │ │  ├─┤ │││ ││ ┬'
+  echo '  └┴┘┴ ┴ ┴ └─┘┴ ┴─┴┘└─┘└─┘'
+  echo -e "${NC}${CYAN}  scope monitor — rojo-sombrero${NC}"
+  echo ""
+}
+
+log()   { echo -e "[$(date '+%H:%M:%S')] ${GREEN}[+]${NC} $*"; }
+info()  { echo -e "[$(date '+%H:%M:%S')] ${BLUE}[*]${NC} $*"; }
+warn()  { echo -e "[$(date '+%H:%M:%S')] ${YELLOW}[!]${NC} $*"; }
+alert() { echo -e "[$(date '+%H:%M:%S')] ${RED}[!!]${NC} $*"; }
+
+usage() {
+  banner
+  sed -n '/^# Usage/,/^$/p' "$0" | sed 's/^# //'
+  exit 0
+}
+
+send_alert() {
+  local title="$1"
+  local body="$2"
+
+  alert "$title"
+  echo -e "$body"
+
+  # Log to alerts file
+  echo "$(date '+%Y-%m-%d %H:%M:%S') | $title" >> "$OUTDIR/alerts.log"
+  echo "$body" >> "$OUTDIR/alerts.log"
+  echo "---" >> "$OUTDIR/alerts.log"
+
+  # Send webhook if configured
+  if [[ -n "$WEBHOOK" ]]; then
+    local payload=$(jq -n \
+      --arg title "$title" \
+      --arg body "$body" \
+      '{content: ("**\($title)**\n```\n\($body)\n```")}')
+    curl -s -H "Content-Type: application/json" -d "$payload" "$WEBHOOK" >/dev/null 2>&1 || true
+  fi
+}
+
+# ─── Scan functions ──────────────────────────────────────────
+
+scan_subdomains() {
+  local domain="$1"
+  local outfile="$OUTDIR/current/${domain}/subdomains.txt"
+  mkdir -p "$(dirname "$outfile")"
+
+  local tmpdir=$(mktemp -d)
+
+  # subfinder
+  if command -v subfinder &>/dev/null; then
+    subfinder -d "$domain" -silent -o "$tmpdir/subfinder.txt" 2>/dev/null || true
+  fi
+
+  # crt.sh
+  curl -s "https://crt.sh/?q=%25.${domain}&output=json" 2>/dev/null \
+    | jq -r '.[].name_value' 2>/dev/null \
+    | sed 's/\*\.//g' \
+    | sort -u > "$tmpdir/crtsh.txt" 2>/dev/null || true
+
+  cat "$tmpdir"/*.txt 2>/dev/null | sort -u > "$outfile" || true
+  rm -rf "$tmpdir"
+}
+
+scan_http() {
+  local domain="$1"
+  local subfile="$OUTDIR/current/${domain}/subdomains.txt"
+  local outfile="$OUTDIR/current/${domain}/http.txt"
+
+  local targets=$(mktemp)
+  echo "$domain" > "$targets"
+  [[ -f "$subfile" ]] && cat "$subfile" >> "$targets"
+  sort -u -o "$targets" "$targets"
+
+  touch "$outfile"
+  if command -v httpx &>/dev/null; then
+    httpx -l "$targets" -silent -status-code -title \
+      -follow-redirects -o "$outfile" 2>/dev/null || true
+  fi
+  rm -f "$targets"
+}
+
+scan_ports() {
+  local domain="$1"
+  local outfile="$OUTDIR/current/${domain}/ports.txt"
+
+  local ip=$(dig +short A "$domain" 2>/dev/null | grep -E '^[0-9]' | head -1)
+  if [[ -n "$ip" ]]; then
+    nmap -sS -T4 --top-ports 100 --open -oG - "$ip" 2>/dev/null \
+      | grep "Ports:" \
+      | sed 's/.*Ports: //' \
+      | tr ',' '\n' \
+      | awk -F/ '{print $1"/"$5}' \
+      | sort > "$outfile" || true
+  fi
+}
+
+# ─── Diff & Alert ────────────────────────────────────────────
+
+diff_and_alert() {
+  local domain="$1"
+  local datatype="$2"
+  local current="$OUTDIR/current/${domain}/${datatype}.txt"
+  local previous="$OUTDIR/previous/${domain}/${datatype}.txt"
+
+  [[ ! -f "$current" ]] && return
+  [[ ! -f "$previous" ]] && return  # First run, nothing to diff
+
+  # New entries (in current but not in previous)
+  local new_entries=$(comm -23 "$current" "$previous" 2>/dev/null)
+  # Removed entries
+  local removed_entries=$(comm -13 "$current" "$previous" 2>/dev/null)
+
+  if [[ -n "$new_entries" ]]; then
+    send_alert "NEW ${datatype^^}: ${domain}" "$new_entries"
+  fi
+
+  if [[ -n "$removed_entries" ]]; then
+    send_alert "REMOVED ${datatype^^}: ${domain}" "$removed_entries"
+  fi
+}
+
+# ─── Main loop ───────────────────────────────────────────────
+
+# Parse args
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -i) INTERVAL="$2"; shift 2 ;;
+    -o) OUTDIR="$2"; shift 2 ;;
+    -w) WEBHOOK="$2"; shift 2 ;;
+    -h|--help) usage ;;
+    -*) echo "Unknown: $1"; usage ;;
+    *)  SCOPE_FILE="$1"; shift ;;
+  esac
+done
+
+if [[ -z "$SCOPE_FILE" ]] || [[ ! -f "$SCOPE_FILE" ]]; then
+  echo "Error: scope file required"
+  usage
+fi
+
+banner
+log "Scope: ${BOLD}${SCOPE_FILE}${NC} ($(wc -l < "$SCOPE_FILE" | tr -d ' ') domains)"
+log "Interval: ${INTERVAL} minutes"
+log "Output: ${OUTDIR}"
+[[ -n "$WEBHOOK" ]] && log "Webhook: configured"
+echo ""
+
+mkdir -p "$OUTDIR"/{current,previous}
+
+# Trap for clean shutdown
+trap 'log "Watchdog stopped."; exit 0' INT TERM
+
+SCAN_NUM=0
+while true; do
+  SCAN_NUM=$((SCAN_NUM + 1))
+  info "Starting scan #${SCAN_NUM}..."
+
+  while IFS= read -r domain; do
+    # Skip empty lines and comments
+    [[ -z "$domain" ]] && continue
+    [[ "$domain" == \#* ]] && continue
+
+    domain=$(echo "$domain" | tr -d '[:space:]')
+    info "Scanning ${BOLD}${domain}${NC}..."
+
+    # Move current to previous
+    if [[ -d "$OUTDIR/current/${domain}" ]]; then
+      mkdir -p "$OUTDIR/previous/${domain}"
+      cp -f "$OUTDIR/current/${domain}"/*.txt "$OUTDIR/previous/${domain}/" 2>/dev/null || true
+    fi
+
+    # Run scans
+    scan_subdomains "$domain"
+    scan_http "$domain"
+    scan_ports "$domain"
+
+    # Diff against previous
+    diff_and_alert "$domain" "subdomains"
+    diff_and_alert "$domain" "http"
+    diff_and_alert "$domain" "ports"
+
+    # Stats
+    local subs=$(wc -l < "$OUTDIR/current/${domain}/subdomains.txt" 2>/dev/null | tr -d ' ')
+    local http=$(wc -l < "$OUTDIR/current/${domain}/http.txt" 2>/dev/null | tr -d ' ')
+    local ports=$(wc -l < "$OUTDIR/current/${domain}/ports.txt" 2>/dev/null | tr -d ' ')
+    log "${domain}: ${subs:-0} subs, ${http:-0} http, ${ports:-0} ports"
+
+  done < "$SCOPE_FILE"
+
+  log "Scan #${SCAN_NUM} complete. Sleeping ${INTERVAL}m..."
+  echo ""
+  sleep "${INTERVAL}m"
+done
