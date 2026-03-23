@@ -1,0 +1,424 @@
+#!/usr/bin/env bash
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  recon - automated target reconnaissance                     ║
+# ║  rojo-sombrero edition                                       ║
+# ╚══════════════════════════════════════════════════════════════╝
+#
+# Usage: recon <domain> [options]
+#   -o <dir>      Output directory (default: ./recon-<domain>-<date>)
+#   -p            Enable port scanning (top 1000, slow on Celeron)
+#   -f            Full port scan (all 65535, very slow)
+#   -n            Run nuclei vulnerability scan
+#   -a            All modules (equivalent to -p -n)
+#   -q            Quiet mode (less output)
+#   -h            Show this help
+
+set -euo pipefail
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+BLUE='\033[0;34m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+BOLD='\033[1m'
+
+# Defaults
+DOMAIN=""
+OUTDIR=""
+DO_PORTS=false
+FULL_PORTS=false
+DO_NUCLEI=false
+QUIET=false
+
+banner() {
+  echo -e "${RED}"
+  echo '  ┬─┐┌─┐┌─┐┌─┐┌┐┌'
+  echo '  ├┬┘├┤ │  │ ││││'
+  echo '  ┴└─└─┘└─┘└─┘┘└┘'
+  echo -e "${NC}${CYAN}  rojo-sombrero edition${NC}"
+  echo ""
+}
+
+log()  { echo -e "${GREEN}[+]${NC} $*"; }
+info() { echo -e "${BLUE}[*]${NC} $*"; }
+warn() { echo -e "${YELLOW}[!]${NC} $*"; }
+err()  { echo -e "${RED}[-]${NC} $*"; }
+
+usage() {
+  banner
+  sed -n '/^# Usage/,/^$/p' "$0" | sed 's/^# //'
+  exit 0
+}
+
+# Parse args
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) OUTDIR="$2"; shift 2 ;;
+    -p) DO_PORTS=true; shift ;;
+    -f) DO_PORTS=true; FULL_PORTS=true; shift ;;
+    -n) DO_NUCLEI=true; shift ;;
+    -a) DO_PORTS=true; DO_NUCLEI=true; shift ;;
+    -q) QUIET=true; shift ;;
+    -h|--help) usage ;;
+    -*) err "Unknown option: $1"; usage ;;
+    *)  DOMAIN="$1"; shift ;;
+  esac
+done
+
+if [[ -z "$DOMAIN" ]]; then
+  usage
+fi
+
+# Strip protocol if given
+DOMAIN=$(echo "$DOMAIN" | sed 's|https\?://||' | sed 's|/.*||')
+
+# Setup output
+TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+OUTDIR="${OUTDIR:-./recon-${DOMAIN}-${TIMESTAMP}}"
+mkdir -p "$OUTDIR"
+
+banner
+log "Target: ${BOLD}${DOMAIN}${NC}"
+log "Output: ${OUTDIR}"
+echo ""
+
+# ─── Module: WHOIS ───────────────────────────────────────────
+phase_whois() {
+  info "WHOIS lookup..."
+  whois "$DOMAIN" > "$OUTDIR/whois.txt" 2>/dev/null || true
+
+  # Extract interesting fields
+  grep -iE "registrar|creation|expir|name server|org|country|state|dnssec" \
+    "$OUTDIR/whois.txt" 2>/dev/null | sort -u > "$OUTDIR/whois-summary.txt" || true
+
+  local registrar=$(grep -i "registrar:" "$OUTDIR/whois.txt" 2>/dev/null | head -1 | sed 's/.*: *//')
+  local created=$(grep -iE "creation|created" "$OUTDIR/whois.txt" 2>/dev/null | head -1 | sed 's/.*: *//')
+  [[ -n "$registrar" ]] && log "Registrar: $registrar"
+  [[ -n "$created" ]] && log "Created: $created"
+}
+
+# ─── Module: DNS ─────────────────────────────────────────────
+phase_dns() {
+  info "DNS enumeration..."
+  local dnsfile="$OUTDIR/dns.txt"
+
+  {
+    echo "=== A Records ==="
+    dig +short A "$DOMAIN" 2>/dev/null
+    echo ""
+    echo "=== AAAA Records ==="
+    dig +short AAAA "$DOMAIN" 2>/dev/null
+    echo ""
+    echo "=== MX Records ==="
+    dig +short MX "$DOMAIN" 2>/dev/null
+    echo ""
+    echo "=== NS Records ==="
+    dig +short NS "$DOMAIN" 2>/dev/null
+    echo ""
+    echo "=== TXT Records ==="
+    dig +short TXT "$DOMAIN" 2>/dev/null
+    echo ""
+    echo "=== CNAME ==="
+    dig +short CNAME "$DOMAIN" 2>/dev/null
+    echo ""
+    echo "=== SOA ==="
+    dig +short SOA "$DOMAIN" 2>/dev/null
+  } > "$dnsfile"
+
+  # Get IPs for later use
+  dig +short A "$DOMAIN" 2>/dev/null | grep -E '^[0-9]' > "$OUTDIR/ips.txt" || true
+  local ip_count=$(wc -l < "$OUTDIR/ips.txt" | tr -d ' ')
+  log "Found ${ip_count} IP(s)"
+
+  # Check for zone transfer
+  info "Checking zone transfers..."
+  for ns in $(dig +short NS "$DOMAIN" 2>/dev/null); do
+    local result=$(dig @"$ns" AXFR "$DOMAIN" +short 2>/dev/null)
+    if [[ -n "$result" ]] && ! echo "$result" | grep -q "Transfer failed"; then
+      warn "ZONE TRANSFER possible on $ns!"
+      echo "$result" > "$OUTDIR/zone-transfer-${ns}.txt"
+    fi
+  done
+}
+
+# ─── Module: Subdomain Enumeration ──────────────────────────
+phase_subdomains() {
+  info "Subdomain enumeration..."
+  local subfile="$OUTDIR/subdomains.txt"
+  local tmpdir=$(mktemp -d)
+
+  # Method 1: subfinder
+  if command -v subfinder &>/dev/null; then
+    info "  subfinder..."
+    subfinder -d "$DOMAIN" -silent -o "$tmpdir/subfinder.txt" 2>/dev/null || true
+  fi
+
+  # Method 2: amass (passive only - active is too slow)
+  if command -v amass &>/dev/null; then
+    info "  amass (passive)..."
+    timeout 120 amass enum -passive -d "$DOMAIN" -o "$tmpdir/amass.txt" 2>/dev/null || true
+  fi
+
+  # Method 3: crt.sh
+  info "  crt.sh..."
+  curl -s "https://crt.sh/?q=%25.${DOMAIN}&output=json" 2>/dev/null \
+    | jq -r '.[].name_value' 2>/dev/null \
+    | sed 's/\*\.//g' \
+    | sort -u > "$tmpdir/crtsh.txt" 2>/dev/null || true
+
+  # Merge and dedupe
+  cat "$tmpdir"/*.txt 2>/dev/null | sort -u > "$subfile" || true
+  rm -rf "$tmpdir"
+
+  local sub_count=$(wc -l < "$subfile" 2>/dev/null | tr -d ' ')
+  log "Found ${sub_count} unique subdomains"
+
+  # Resolve subdomains
+  if command -v dnsx &>/dev/null && [[ "$sub_count" -gt 0 ]]; then
+    info "Resolving subdomains with dnsx..."
+    dnsx -l "$subfile" -silent -a -resp -o "$OUTDIR/subdomains-resolved.txt" 2>/dev/null || true
+    local alive=$(wc -l < "$OUTDIR/subdomains-resolved.txt" 2>/dev/null | tr -d ' ')
+    log "${alive} subdomains resolve"
+  fi
+}
+
+# ─── Module: HTTP Probing ────────────────────────────────────
+phase_http() {
+  info "HTTP probing..."
+  local subfile="$OUTDIR/subdomains.txt"
+  local httpfile="$OUTDIR/http-alive.txt"
+
+  # Build target list
+  local targets=$(mktemp)
+  echo "$DOMAIN" > "$targets"
+  [[ -f "$subfile" ]] && cat "$subfile" >> "$targets"
+  sort -u -o "$targets" "$targets"
+
+  if command -v httpx &>/dev/null; then
+    httpx -l "$targets" -silent -status-code -title -tech-detect \
+      -follow-redirects -o "$httpfile" 2>/dev/null || true
+
+    local alive=$(wc -l < "$httpfile" 2>/dev/null | tr -d ' ')
+    log "${alive} live HTTP services"
+
+    # Extract just URLs for other tools
+    awk '{print $1}' "$httpfile" 2>/dev/null > "$OUTDIR/urls.txt" || true
+  else
+    # Fallback: curl probe
+    while IFS= read -r host; do
+      for scheme in https http; do
+        local code=$(curl -s -o /dev/null -w "%{http_code}" -m 5 "${scheme}://${host}" 2>/dev/null)
+        if [[ "$code" != "000" ]]; then
+          local title=$(curl -s -m 5 "${scheme}://${host}" 2>/dev/null | grep -oP '(?<=<title>).*?(?=</title>)' | head -1)
+          echo "${scheme}://${host} [$code] [$title]" >> "$httpfile"
+        fi
+      done
+    done < "$targets"
+    log "$(wc -l < "$httpfile" 2>/dev/null | tr -d ' ') live HTTP services"
+  fi
+
+  rm -f "$targets"
+}
+
+# ─── Module: Tech Detection ─────────────────────────────────
+phase_tech() {
+  info "Technology fingerprinting..."
+  local techfile="$OUTDIR/tech.txt"
+
+  # Grab headers and analyze
+  for scheme in https http; do
+    local url="${scheme}://${DOMAIN}"
+    local headers=$(curl -sI -m 10 "$url" 2>/dev/null)
+    if [[ -n "$headers" ]]; then
+      echo "=== $url ===" >> "$techfile"
+      echo "$headers" >> "$techfile"
+      echo "" >> "$techfile"
+
+      # Extract interesting headers
+      local server=$(echo "$headers" | grep -i "^server:" | head -1 | sed 's/[Ss]erver: *//')
+      local powered=$(echo "$headers" | grep -i "^x-powered-by:" | head -1 | sed 's/[Xx]-[Pp]owered-[Bb]y: *//')
+      local via=$(echo "$headers" | grep -i "^via:" | head -1)
+      [[ -n "$server" ]] && log "Server: $server"
+      [[ -n "$powered" ]] && log "Powered by: $powered"
+
+      # Security headers check
+      {
+        echo "=== Security Headers Check ==="
+        for hdr in "Strict-Transport-Security" "Content-Security-Policy" "X-Frame-Options" \
+                   "X-Content-Type-Options" "X-XSS-Protection" "Referrer-Policy" \
+                   "Permissions-Policy"; do
+          if echo "$headers" | grep -qi "^${hdr}:"; then
+            echo "  [PRESENT] $hdr"
+          else
+            echo "  [MISSING] $hdr"
+          fi
+        done
+      } >> "$techfile"
+      break
+    fi
+  done
+}
+
+# ─── Module: Port Scanning ───────────────────────────────────
+phase_ports() {
+  if [[ "$DO_PORTS" != true ]]; then return; fi
+
+  local ip=$(head -1 "$OUTDIR/ips.txt" 2>/dev/null)
+  if [[ -z "$ip" ]]; then
+    warn "No IP found, skipping port scan"
+    return
+  fi
+
+  if [[ "$FULL_PORTS" == true ]]; then
+    info "Full port scan (65535 ports) on $ip — this will take a while..."
+    nmap -p- -sV -sC --open -T4 -oA "$OUTDIR/nmap-full" "$ip" 2>/dev/null || true
+  else
+    info "Port scan (top 1000) on $ip..."
+    nmap -sV -sC --open -T4 -oA "$OUTDIR/nmap-top1000" "$ip" 2>/dev/null || true
+  fi
+
+  # Quick summary
+  local open=$(grep "^[0-9]" "$OUTDIR"/nmap-*.nmap 2>/dev/null | grep "open" || true)
+  if [[ -n "$open" ]]; then
+    log "Open ports:"
+    echo "$open" | while IFS= read -r line; do
+      echo -e "  ${CYAN}${line}${NC}"
+    done
+  fi
+}
+
+# ─── Module: Nuclei ──────────────────────────────────────────
+phase_nuclei() {
+  if [[ "$DO_NUCLEI" != true ]]; then return; fi
+  if ! command -v nuclei &>/dev/null; then
+    warn "nuclei not installed, skipping"
+    return
+  fi
+
+  local urlfile="$OUTDIR/urls.txt"
+  if [[ ! -s "$urlfile" ]]; then
+    urlfile=$(mktemp)
+    echo "https://${DOMAIN}" > "$urlfile"
+  fi
+
+  info "Nuclei vulnerability scan..."
+  nuclei -l "$urlfile" -severity low,medium,high,critical \
+    -o "$OUTDIR/nuclei.txt" -silent 2>/dev/null || true
+
+  local vulns=$(wc -l < "$OUTDIR/nuclei.txt" 2>/dev/null | tr -d ' ')
+  if [[ "$vulns" -gt 0 ]]; then
+    warn "Found ${vulns} potential vulnerabilities!"
+  else
+    log "No vulnerabilities found by nuclei"
+  fi
+}
+
+# ─── Module: Report ──────────────────────────────────────────
+generate_report() {
+  info "Generating report..."
+  local report="$OUTDIR/REPORT.md"
+
+  cat > "$report" << HEADER
+# Recon Report: ${DOMAIN}
+**Date:** $(date '+%Y-%m-%d %H:%M:%S')
+**Tool:** recon (rojo-sombrero edition)
+
+---
+
+HEADER
+
+  # IPs
+  if [[ -s "$OUTDIR/ips.txt" ]]; then
+    echo "## IP Addresses" >> "$report"
+    echo '```' >> "$report"
+    cat "$OUTDIR/ips.txt" >> "$report"
+    echo '```' >> "$report"
+    echo "" >> "$report"
+  fi
+
+  # WHOIS summary
+  if [[ -s "$OUTDIR/whois-summary.txt" ]]; then
+    echo "## WHOIS Summary" >> "$report"
+    echo '```' >> "$report"
+    cat "$OUTDIR/whois-summary.txt" >> "$report"
+    echo '```' >> "$report"
+    echo "" >> "$report"
+  fi
+
+  # Subdomains
+  if [[ -s "$OUTDIR/subdomains.txt" ]]; then
+    local count=$(wc -l < "$OUTDIR/subdomains.txt" | tr -d ' ')
+    echo "## Subdomains ($count)" >> "$report"
+    echo '```' >> "$report"
+    head -50 "$OUTDIR/subdomains.txt" >> "$report"
+    [[ "$count" -gt 50 ]] && echo "... and $((count - 50)) more (see subdomains.txt)" >> "$report"
+    echo '```' >> "$report"
+    echo "" >> "$report"
+  fi
+
+  # Live HTTP
+  if [[ -s "$OUTDIR/http-alive.txt" ]]; then
+    echo "## Live HTTP Services" >> "$report"
+    echo '```' >> "$report"
+    cat "$OUTDIR/http-alive.txt" >> "$report"
+    echo '```' >> "$report"
+    echo "" >> "$report"
+  fi
+
+  # Tech
+  if [[ -s "$OUTDIR/tech.txt" ]]; then
+    echo "## Technology / Headers" >> "$report"
+    echo '```' >> "$report"
+    cat "$OUTDIR/tech.txt" >> "$report"
+    echo '```' >> "$report"
+    echo "" >> "$report"
+  fi
+
+  # Ports
+  for nmapfile in "$OUTDIR"/nmap-*.nmap; do
+    if [[ -f "$nmapfile" ]]; then
+      echo "## Port Scan" >> "$report"
+      echo '```' >> "$report"
+      cat "$nmapfile" >> "$report"
+      echo '```' >> "$report"
+      echo "" >> "$report"
+      break
+    fi
+  done
+
+  # Nuclei
+  if [[ -s "$OUTDIR/nuclei.txt" ]]; then
+    echo "## Vulnerabilities (Nuclei)" >> "$report"
+    echo '```' >> "$report"
+    cat "$OUTDIR/nuclei.txt" >> "$report"
+    echo '```' >> "$report"
+    echo "" >> "$report"
+  fi
+
+  # File listing
+  echo "## Output Files" >> "$report"
+  echo '```' >> "$report"
+  ls -lh "$OUTDIR"/ >> "$report"
+  echo '```' >> "$report"
+
+  log "Report saved to ${BOLD}${report}${NC}"
+}
+
+# ─── Run ─────────────────────────────────────────────────────
+SECONDS=0
+
+phase_whois
+phase_dns
+phase_subdomains
+phase_http
+phase_tech
+phase_ports
+phase_nuclei
+generate_report
+
+elapsed=$SECONDS
+echo ""
+log "${BOLD}Recon complete in $((elapsed / 60))m $((elapsed % 60))s${NC}"
+log "Results: ${BOLD}${OUTDIR}/${NC}"
