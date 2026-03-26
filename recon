@@ -9,7 +9,8 @@
 #   -p            Enable port scanning (top 1000, slow on Celeron)
 #   -f            Full port scan (all 65535, very slow)
 #   -n            Run nuclei vulnerability scan
-#   -a            All modules (equivalent to -p -n)
+#   -w            URL archive discovery (wayback, gau, commoncrawl)
+#   -a            All modules (equivalent to -p -n -w)
 #   -q            Quiet mode (less output)
 #   -h            Show this help
 
@@ -30,6 +31,7 @@ OUTDIR=""
 DO_PORTS=false
 FULL_PORTS=false
 DO_NUCLEI=false
+DO_WAYBACK=false
 QUIET=false
 
 banner() {
@@ -59,7 +61,8 @@ while [[ $# -gt 0 ]]; do
     -p) DO_PORTS=true; shift ;;
     -f) DO_PORTS=true; FULL_PORTS=true; shift ;;
     -n) DO_NUCLEI=true; shift ;;
-    -a) DO_PORTS=true; DO_NUCLEI=true; shift ;;
+    -w) DO_WAYBACK=true; shift ;;
+    -a) DO_PORTS=true; DO_NUCLEI=true; DO_WAYBACK=true; shift ;;
     -q) QUIET=true; shift ;;
     -h|--help) usage ;;
     -*) err "Unknown option: $1"; usage ;;
@@ -262,6 +265,79 @@ phase_tech() {
   done
 }
 
+# ─── Module: URL Archive / Wayback ───────────────────────────
+phase_wayback() {
+  if [[ "$DO_WAYBACK" != true ]]; then return; fi
+
+  info "URL archive discovery..."
+  local urlarchive="$OUTDIR/urls-archived.txt"
+  local tmpdir=$(mktemp -d)
+  local target_list=$(mktemp)
+
+  # Build target list from domain + subdomains
+  echo "$DOMAIN" > "$target_list"
+  [[ -f "$OUTDIR/subdomains.txt" ]] && cat "$OUTDIR/subdomains.txt" >> "$target_list"
+  sort -u -o "$target_list" "$target_list"
+
+  # Method 1: gau (Wayback, OTX, CommonCrawl, URLScan)
+  if command -v gau &>/dev/null; then
+    info "  gau (wayback + OTX + commoncrawl)..."
+    gau --threads 5 --timeout 60 --o "$tmpdir/gau.txt" < "$target_list" 2>/dev/null || true
+    local gau_count=$(wc -l < "$tmpdir/gau.txt" 2>/dev/null | tr -d ' ')
+    [[ "$gau_count" -gt 0 ]] && log "gau found ${gau_count} URLs"
+  fi
+
+  # Method 2: Direct Wayback CDX API (fallback / supplement)
+  info "  Wayback CDX API..."
+  while IFS= read -r target; do
+    curl -s "http://web.archive.org/cdx/search/cdx?url=*.${target}/*&output=text&fl=original&collapse=urlkey" \
+      -m 30 2>/dev/null >> "$tmpdir/wayback.txt" || true
+  done < <(head -20 "$target_list")  # limit to top 20 to avoid timeout
+  local wb_count=$(wc -l < "$tmpdir/wayback.txt" 2>/dev/null | tr -d ' ')
+  [[ "$wb_count" -gt 0 ]] && log "Wayback CDX found ${wb_count} URLs"
+
+  # Merge, dedupe, sort
+  cat "$tmpdir"/*.txt 2>/dev/null | sort -u > "$urlarchive" || true
+  local total=$(wc -l < "$urlarchive" 2>/dev/null | tr -d ' ')
+  log "Total unique archived URLs: ${BOLD}${total}${NC}"
+
+  # ─── Extract interesting patterns ───
+  local interesting="$OUTDIR/urls-interesting.txt"
+  {
+    echo "=== Parameters (potential injection points) ==="
+    grep -E '\?' "$urlarchive" 2>/dev/null | sort -u | head -500
+    echo ""
+    echo "=== API / Config endpoints ==="
+    grep -iE '(api/|/v[0-9]/|\.json|\.xml|\.yaml|\.yml|\.env|\.config|\.conf|\.bak|\.old|\.sql|\.zip|\.tar|\.gz|\.log|\.txt|/graphql|/swagger|/openapi|/admin|/debug|/internal|/backup|\.git)' \
+      "$urlarchive" 2>/dev/null | sort -u
+    echo ""
+    echo "=== JavaScript files ==="
+    grep -iE '\.js(\?|$)' "$urlarchive" 2>/dev/null | grep -v '\.json' | sort -u | head -200
+    echo ""
+    echo "=== Potentially sensitive paths ==="
+    grep -iE '(password|token|secret|key|auth|login|signup|register|upload|download|reset|verify|confirm|checkout|payment|admin|dashboard|internal|staging|dev\.|test\.)' \
+      "$urlarchive" 2>/dev/null | sort -u | head -200
+  } > "$interesting" 2>/dev/null || true
+
+  local int_count=$(grep -c '.' "$interesting" 2>/dev/null || echo "0")
+  [[ "$int_count" -gt 0 ]] && log "Extracted ${int_count} interesting URLs/patterns"
+
+  # ─── Extract unique parameters for fuzzing ───
+  local params="$OUTDIR/params.txt"
+  grep -oP '[\?&]\K[^=]+' "$urlarchive" 2>/dev/null | sort | uniq -c | sort -rn > "$params" || true
+  local param_count=$(wc -l < "$params" 2>/dev/null | tr -d ' ')
+  [[ "$param_count" -gt 0 ]] && log "Found ${param_count} unique parameters"
+
+  # ─── Feed URLs back to nuclei target list if nuclei is enabled ───
+  if [[ "$DO_NUCLEI" == true ]] && [[ -s "$urlarchive" ]]; then
+    # Add parameterized URLs to the nuclei target list
+    grep -E '\?' "$urlarchive" 2>/dev/null | head -500 >> "$OUTDIR/urls.txt" 2>/dev/null || true
+    sort -u -o "$OUTDIR/urls.txt" "$OUTDIR/urls.txt" 2>/dev/null || true
+  fi
+
+  rm -rf "$tmpdir" "$target_list"
+}
+
 # ─── Module: Port Scanning ───────────────────────────────────
 phase_ports() {
   if [[ "$DO_PORTS" != true ]]; then return; fi
@@ -377,6 +453,29 @@ HEADER
     echo "" >> "$report"
   fi
 
+  # Archived URLs
+  if [[ -s "$OUTDIR/urls-archived.txt" ]]; then
+    local arch_count=$(wc -l < "$OUTDIR/urls-archived.txt" | tr -d ' ')
+    echo "## Archived URLs ($arch_count total)" >> "$report"
+    echo "" >> "$report"
+    if [[ -s "$OUTDIR/params.txt" ]]; then
+      echo "### Top Parameters" >> "$report"
+      echo '```' >> "$report"
+      head -30 "$OUTDIR/params.txt" >> "$report"
+      echo '```' >> "$report"
+      echo "" >> "$report"
+    fi
+    if [[ -s "$OUTDIR/urls-interesting.txt" ]]; then
+      local int_lines=$(wc -l < "$OUTDIR/urls-interesting.txt" | tr -d ' ')
+      echo "### Interesting URLs ($int_lines lines)" >> "$report"
+      echo '```' >> "$report"
+      head -80 "$OUTDIR/urls-interesting.txt" >> "$report"
+      [[ "$int_lines" -gt 80 ]] && echo "... see urls-interesting.txt for full list" >> "$report"
+      echo '```' >> "$report"
+      echo "" >> "$report"
+    fi
+  fi
+
   # Ports
   for nmapfile in "$OUTDIR"/nmap-*.nmap; do
     if [[ -f "$nmapfile" ]]; then
@@ -415,6 +514,7 @@ phase_dns
 phase_subdomains
 phase_http
 phase_tech
+phase_wayback
 phase_ports
 phase_nuclei
 generate_report
